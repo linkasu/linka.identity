@@ -15,9 +15,10 @@ import (
 // A serverless instance may be suspended between requests, so Run is not the
 // sole source of progress. The private tick remains the recovery mechanism.
 type DeliveryWorker struct {
-	broker *Broker
-	sender MailSender
-	logger *slog.Logger
+	broker    *Broker
+	sender    MailSender
+	logger    *slog.Logger
+	readiness deliveryReadiness
 }
 
 func NewDeliveryWorker(broker *Broker, sender MailSender, logger *slog.Logger) (*DeliveryWorker, error) {
@@ -27,7 +28,30 @@ func NewDeliveryWorker(broker *Broker, sender MailSender, logger *slog.Logger) (
 	return &DeliveryWorker{broker: broker, sender: sender, logger: logger}, nil
 }
 
-func (w *DeliveryWorker) Process(ctx context.Context) error {
+func (w *DeliveryWorker) RegistrationStatus() (bool, uint64) {
+	if w == nil {
+		return false, 0
+	}
+	return w.readiness.status()
+}
+
+func (w *DeliveryWorker) Process(ctx context.Context) (err error) {
+	w.readiness.begin()
+	// A panic or Goexit invalidates health without recovering or replacing it.
+	returned := false
+	defer func() {
+		if !returned {
+			w.readiness.finish(errors.New("public account delivery interrupted"))
+			return
+		}
+		w.readiness.finish(err)
+	}()
+	err = w.process(ctx)
+	returned = true
+	return err
+}
+
+func (w *DeliveryWorker) process(ctx context.Context) error {
 	for processed := 0; processed < 5; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -36,12 +60,13 @@ func (w *DeliveryWorker) Process(ctx context.Context) error {
 		if err != nil {
 			return errors.New("public account sender lease unavailable")
 		}
-		worked, err := w.broker.ProcessEmail(ctx, w.sender, owner)
+		worked, err := w.broker.processEmail(ctx, w.sender, owner, w.readiness.observeDelivery)
 		if err != nil {
 			var limited *store.PublicRateLimitError
 			if !errors.As(err, &limited) {
 				return err
 			}
+			w.readiness.deferUntil(limited.RetryAt)
 			wait := time.Until(limited.RetryAt) + time.Microsecond
 			if wait <= 0 {
 				wait = time.Microsecond

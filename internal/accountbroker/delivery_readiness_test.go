@@ -531,3 +531,153 @@ func TestDeliveryWorkerReadinessDoesNotHoldHealthLockDuringIO(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type readinessAcknowledgedRepository struct {
+	*beginRepository
+	finishes int
+	state    domain.PublicChallengeState
+	readErr  error
+}
+
+func (r *readinessAcknowledgedRepository) FinishPublicEmailDelivery(_ context.Context, id, _ string, _ domain.PublicChallengeState) error {
+	r.finishes++
+	row := r.rows[id]
+	// Match Store's nil acknowledgement when a terminal state wins the finish race.
+	row.State = r.state
+	r.rows[id] = row
+	return nil
+}
+
+func (r *readinessAcknowledgedRepository) PublicEmailChallenge(ctx context.Context, id string) (store.PublicEmailChallenge, error) {
+	if r.finishes > 0 && r.readErr != nil {
+		return store.PublicEmailChallenge{}, r.readErr
+	}
+	return r.beginRepository.PublicEmailChallenge(ctx, id)
+}
+
+func TestDeliveryWorkerReadinessAcknowledgedCancellationCannotClearFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		state   domain.PublicChallengeState
+		readErr error
+		failure bool
+	}{
+		{name: "cancelled", state: domain.PublicChallengeCancelled},
+		{name: "delivery_failed", state: domain.PublicChallengeDeliveryFailed, failure: true},
+		{name: "delivery_uncertain", state: domain.PublicChallengeDeliveryUncertain, failure: true},
+		{name: "read_error", state: domain.PublicChallengeDelivered, readErr: errors.New("saved challenge read failed"), failure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, repository, _, input := newBeginBroker(t)
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			b.logger = logger
+			sender := &fixtureMail{err: &accountmail.DeliveryError{Stage: "recipient"}}
+			worker, err := NewDeliveryWorker(b, sender, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker.readiness.now = func() time.Time { return time.Unix(1800000000, 0) }
+			if _, err := b.Begin(t.Context(), "fixture-installation-refresh", input); err != nil {
+				t.Fatal(err)
+			}
+			if err := worker.Process(t.Context()); err != nil {
+				t.Fatalf("persisted terminal failure changed nil Process result: %v", err)
+			}
+			ready, failed := worker.RegistrationStatus()
+			if ready || failed == 0 || repository.rows[input.RequestID].State != domain.PublicChallengeDeliveryFailed {
+				t.Fatal("fixture did not establish a prior delivery-failure latch")
+			}
+			acknowledged := &readinessAcknowledgedRepository{beginRepository: repository, state: tc.state, readErr: tc.readErr}
+			b.repository = acknowledged
+			sender.err = nil
+			input.RequestID = "42146367-e93b-4114-8299-64c13f2760d1"
+			if _, err := b.Begin(t.Context(), "fixture-installation-refresh", input); err != nil {
+				t.Fatal(err)
+			}
+			if err := worker.Process(t.Context()); err != nil {
+				t.Fatalf("acknowledged terminal outcome changed nil Process result: %v", err)
+			}
+			if acknowledged.finishes != 1 || sender.calls != 2 ||
+				repository.rows[input.RequestID].State != tc.state {
+				t.Fatal("fixture did not preserve accepted SMTP plus nil terminal acknowledgement")
+			}
+			ready, generation := worker.RegistrationStatus()
+			if ready {
+				t.Error("acknowledged terminal outcome or read error cleared the prior failure latch")
+			}
+			if tc.failure && generation <= failed || !tc.failure && generation != failed {
+				t.Fatal("terminal observation lost a new failure or invented one for cancellation")
+			}
+		})
+	}
+}
+
+type readinessTerminalRepository struct {
+	*beginRepository
+	phase string
+	state domain.PublicChallengeState
+}
+
+func (r readinessTerminalRepository) ClaimPublicEmailDelivery(ctx context.Context, owner string, products []string, daily uint64) (store.PublicEmailChallenge, store.EmailVerification, error) {
+	row, verification, err := r.beginRepository.ClaimPublicEmailDelivery(ctx, owner, products, daily)
+	if err == nil && r.phase == "claim" {
+		row.State = r.state
+		r.rows[row.ID] = row
+	}
+	return row, verification, err
+}
+
+func (r readinessTerminalRepository) PublicEmailChallenge(ctx context.Context, id string) (store.PublicEmailChallenge, error) {
+	row, err := r.beginRepository.PublicEmailChallenge(ctx, id)
+	if err == nil && r.phase == "live" {
+		row.State = r.state
+		r.rows[id] = row
+	}
+	return row, err
+}
+
+func TestDeliveryWorkerReadinessClaimAndLiveTerminalFailuresLatch(t *testing.T) {
+	for _, tc := range []struct {
+		phase string
+		state domain.PublicChallengeState
+	}{
+		{"claim", domain.PublicChallengeDeliveryFailed},
+		{"claim", domain.PublicChallengeDeliveryUncertain},
+		{"live", domain.PublicChallengeDeliveryFailed},
+		{"live", domain.PublicChallengeDeliveryUncertain},
+	} {
+		t.Run(tc.phase+"/"+string(tc.state), func(t *testing.T) {
+			b, repository, _, input := newBeginBroker(t)
+			if _, err := b.Begin(t.Context(), "fixture-installation-refresh", input); err != nil {
+				t.Fatal(err)
+			}
+			b.repository = readinessTerminalRepository{beginRepository: repository, phase: tc.phase, state: tc.state}
+			sender := &fixtureMail{}
+			worker, err := NewDeliveryWorker(b, sender, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker.readiness.now = func() time.Time { return time.Unix(1800000000, 0) }
+			if ready, generation := worker.RegistrationStatus(); ready || generation != 0 {
+				t.Fatal("fixture must start without a prior failure latch")
+			}
+			if err := worker.Process(t.Context()); err != nil {
+				t.Fatalf("saved terminal outcome changed nil Process result: %v", err)
+			}
+			if sender.calls != 0 || repository.rows[input.RequestID].State != tc.state {
+				t.Fatal("terminal observation sent SMTP or changed the saved outcome")
+			}
+			ready, failed := worker.RegistrationStatus()
+			if ready || failed == 0 {
+				t.Error("positively read terminal failure disappeared from worker health")
+			}
+			if err := worker.Process(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if ready, generation := worker.RegistrationStatus(); ready || generation == 0 || generation != failed ||
+				sender.calls != 0 || repository.rows[input.RequestID].State != tc.state {
+				t.Fatal("empty Process cleared the saved terminal failure or changed its durable outcome")
+			}
+		})
+	}
+}

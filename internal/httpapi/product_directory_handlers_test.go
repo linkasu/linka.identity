@@ -56,7 +56,7 @@ func directoryHandler(t *testing.T, module ProductDirectory, logs *bytes.Buffer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(nil, nil, nil, authenticator, nil, nil, nil, nil, module, nil, false, time.Minute, slog.New(slog.NewJSONHandler(logs, nil)))
+	return New(nil, nil, nil, authenticator, nil, nil, nil, nil, module, nil, false, time.Minute, slog.New(slog.NewJSONHandler(logs, nil)), nil)
 }
 
 func TestProductDirectoryReturnsTypedContractAndAuthenticatedPrincipal(t *testing.T) {

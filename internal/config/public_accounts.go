@@ -15,6 +15,7 @@ import (
 
 type PublicAccountConfig struct {
 	Enabled                                    bool
+	RegistrationCapabilityEnabled              bool
 	Products                                   map[string]struct{}
 	PolicyVersion, OTPKeyID                    string
 	OTPKey                                     []byte
@@ -26,6 +27,10 @@ func loadPublicAccounts(lookup func(string) (string, bool), products map[string]
 	cfg := PublicAccountConfig{OTPKeyID: "otp-v1", DailyLimit: 200}
 	var err error
 	cfg.Enabled, err = boolValue(lookup, "PUBLIC_ACCOUNT_ENABLED", false)
+	if err != nil {
+		return PublicAccountConfig{}, err
+	}
+	cfg.RegistrationCapabilityEnabled, err = boolValue(lookup, "PUBLIC_REGISTRATION_CAPABILITY_ENABLED", false)
 	if err != nil {
 		return PublicAccountConfig{}, err
 	}

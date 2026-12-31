@@ -6,6 +6,7 @@
 
 | Метод / путь | Назначение |
 | --- | --- |
+| `GET /v1/public/registration-capability` | Read-only advisory snapshot для точных product/policy, без Bearer; отдельная default-off активация |
 | `POST /v1/public/email/challenges` | Registered product, purpose `product_registration`, request UUID, email, client nonce, self/representative; installation refresh capability в Authorization |
 | `POST /v1/public/email/challenges/{id}/verify` | Code, nonce и product в том же installation context |
 | `POST /v1/public/account-sessions/refresh` | Вращаемая capability устройства; replay отзывает её session family |
@@ -25,7 +26,7 @@
 - Refresh требует **account refresh capability**, opaque canonical base64url, не installation JWT и не account JWT; тело строго `{}`. Сохранять новую capability атомарно вместо прежней. Revoke требует **account JWT** и `{}`, ответ `{revoked: true}`. Registration receipt подписана для локального доступа, никогда не передаётся как online bearer; account/installation/metrics/receipt purposes невзаимозаменяемы.
 - Profile требует account JWT и `{version, holder_role, country?, region?}`. `version` — ожидаемая текущая версия (CAS); конфликт даёт `409`, успех возвращает полный `{product, account_key, version, holder_role, country, region, updated_at}` с новой версией. Страна/регион — только заявленные коды вида `RU`/`RU-MOW`, регион должен соответствовать стране; omission/пустая строка очищают значение. Нет email, произвольного адреса или вывода географии из IP.
 - Public account endpoints требуют один `Authorization`, `application/json`, non-null object до 4 KiB, без query и неизвестных полей; все ответы `Cache-Control: no-store`. Ошибки JSON `{error}`: `400 invalid_request`/`challenge_rejected`, `401 invalid_credential`, `403 forbidden`/`forbidden_origin`, `409 conflict`, `429 rate_limited` с целочисленным `Retry-After` в секундах, `503 account_unavailable`.
-- Public `OPTIONS` для каждого public route передаётся приложению. Только точные origins из `PUBLIC_INSTALLATION_ALLOWED_ORIGINS`; разрешены `POST, PUT, OPTIONS` и headers `Authorization, Content-Type`. Нет cookies/`Access-Control-Allow-Credentials`. Native clients не отправляют Origin. Directory не использует public CORS и не принимает public account credentials.
+- Public `OPTIONS` для каждого public route передаётся приложению. Только точные origins из `PUBLIC_INSTALLATION_ALLOWED_ORIGINS`; разрешены `GET, POST, PUT, OPTIONS` и headers `Authorization, Content-Type`. Нет cookies/`Access-Control-Allow-Credentials`. Native clients не отправляют Origin. Directory не использует public CORS и не принимает public account credentials.
 - Directory query: `{product_id?, cursor?, limit?}`; product можно опустить только у single-product workload, limit 0/omission = 25, максимум 50. Ответ `{contract_version: 1, product, entries, next_cursor?, data_as_of}`; opaque cursor привязан к продукту. Entry: `{account_key, contact_reference, email, origin, verified_at, holder_role, country, region, version, telemetry_preference, permissions}`. Email раскрывается только этому scoped workload; `account_key` — alias directory/telemetry audience, не public account audience.
 - Directory check: `{product_id?, references}` (1..50 уникальных contact references), ответ `{contract_version: 1, product, results, checked_at}`. Каждый result содержит `contact_reference`, `state: active|inactive|unknown`; при active — `account_key`, `version`, `permissions`, иначе `reason`. Permissions по `news/research/service`: `status: unknown|granted|withdrawn` и evidence/policy/time при наличии; `unknown` не даёт права отправки. Query/check — JSON object до 64 KiB, без query и неизвестных полей; ошибки `400`, `401`, `403`, `409`, `503 directory_unavailable`.
 
@@ -34,6 +35,26 @@
 `.env.example` оставляет `PUBLIC_ACCOUNT_ENABLED=false`, `PUBLIC_ACCOUNT_PRODUCTS` и секреты пустыми. При включении нужны зарегистрированные `PRODUCTS_JSON`/`PUBLIC_INSTALLATION_PRODUCTS`, `TOKEN_MAX_TTL >= 5m`, утверждённый `PUBLIC_ACCOUNT_POLICY_VERSION`, `PUBLIC_ACCOUNT_OTP_KEY_ID` (default `otp-v1`), независимый `PUBLIC_ACCOUNT_OTP_KEY_BASE64` (canonical standard base64, 32..128 байт), `PUBLIC_ACCOUNT_SMTP_ADDR` (`host:port`), `PUBLIC_ACCOUNT_SMTP_USER`, `PUBLIC_ACCOUNT_SMTP_PASSWORD`, `PUBLIC_ACCOUNT_SMTP_FROM` (bare email). Реальные секреты — только из защищённого хранилища.
 
 `PUBLIC_ACCOUNT_PRODUCTS` — разделённый `;` signup allowlist, подмножество `PUBLIC_INSTALLATION_PRODUCTS`. Пустой список при включённом broker останавливает begin/verify, но не refresh/revoke/profile уже созданных сессий. `PUBLIC_ACCOUNT_ENABLED=false` выключает account broker целиком; это не эквивалент паузы signup. `PUBLIC_ACCOUNT_DAILY_LIMIT` (default 200, диапазон 1..10000) ограничивает попытки SMTP за rolling 24h и отдельно число requested/delivering jobs в общей очереди. При заполнении очереди новый Begin не принят: `429 rate_limited`, `Retry-After: 60`; exact retry уже queued запроса остаётся status poll без нового списания. Перед SMTP claim резервируются rolling-24h budget и темп 1/s; очередь растягивается внутри действующих квот, не увеличивает их. Другие cloud SMTP users продолжают делить provider quotas. Эти ограничения не включают маркетинг или историческую рассылку и не являются capacity approval.
+
+## Read-only registration capability
+
+`GET /v1/public/registration-capability?product_id=linka-looks&policy_version=<account-policy>` не требует Bearer, не принимает body и не создаёт installation, challenge, session или доставку. Разрешены ровно по одному `product_id` и `policy_version`, без лишних ключей: product соответствует `^[a-z][a-z0-9_-]{1,63}$`, policy — canonical trimmed UTF-8 длиной 1..100 символов, без `@` и управляющих символов. Некорректный query/body даёт `400 invalid_request`; валидный, но не разрешённый product/policy — `200` с `false`, без раскрытия allowlists.
+
+Ответ содержит ровно пять полей и всегда `Cache-Control: no-store`:
+
+```json
+{"contract_version":1,"product_id":"linka-looks","policy_version":"product-registration-v1","registration_available":false,"account_contract_version":1}
+```
+
+`PUBLIC_REGISTRATION_CAPABILITY_ENABLED` — отдельный optional boolean, default `false`, не включает account broker. Без него, без broker или readiness dependency ответ остаётся `false`, без DB/SMTP-проверок. В deployment/environment этот change флаг не включает. Перед отдельной активацией обязательны квалифицированный deployed registration flow, реальный OTP smoke и достаточная provider capacity; публикация source или `/readyz: 200` этого не доказывают.
+
+При активации проверяются разрешённые product/policy, свежая доступность **этого экземпляра** delivery worker, existing DB schema, свободные rolling-квоты `otp-send:daily` за 24 часа и `otp-send:global` за секунду, затем bounded no-send SMTP connection/verified TLS/AUTH/QUIT. Нет `MAIL`, `RCPT`, `DATA`, вызовов `Send`/`Process`, reservations, auth-quota writes или persisted health tables. Наблюдение worker сначала unknown, недоступно при busy/error/panic/clock rollback или возрасте завершённого успешного Process от 15 секунд. Известная ошибка доставки не снимается пустыми успешными polls: требуется принятая SMTP и сохранённая доставка. Quota `RetryAt` блокирует отдельно; новая ошибка во время проверки отсекается failure generation.
+
+Общий cooperative context budget — 2 секунды; зависимости обязаны соблюдать cancellation. Unknown/stale/error/timeout/cancel означает `false`. Положительного cache нет. На экземпляр действует отдельный capability token bucket capacity 1/refill 30 секунд (`429`, `Retry-After: 30`) и прежний shared public limiter (`Retry-After: 1`). `OPTIONS` принимает GET query без readiness/probe; `HEAD` возвращает `405`, `Allow: GET, OPTIONS`, до проверки.
+
+`true` — только point-in-time advisory snapshot: не резервирует будущую квоту, не доказывает здоровье других экземпляров/процессов и не гарантирует доставку на конкретный mailbox. Known local delivery failure не выдаётся за успех, но no-send probe не заменяет operational delivery evidence. Клиент трактует missing/404, malformed, error и timeout как unavailable/offline; этот source change не вводит клиентский startup gate и не меняет offline-сеанс или logout.
+
+Совместимость: новая RAM-only health state не меняет schema и старые delivery/claim/retry/counter semantics; новый binary использует прежние данные, старый binary не знает optional flag/route. `/readyz` и I1 DTO остаются прежними. Production deploy/enablement, Metrics V3 и клиентский допуск — отдельные gates.
 
 ## Матрица локального доступа
 

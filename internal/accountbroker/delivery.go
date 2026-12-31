@@ -52,6 +52,10 @@ func (b *Broker) logDelivery(ctx context.Context, stage deliveryStage, outcome d
 // ProcessEmail processes at most one durable job. Unknown SMTP outcomes are never
 // retried; a valid code can still prove receipt without an SMTP acknowledgement.
 func (b *Broker) ProcessEmail(ctx context.Context, sender MailSender, owner string) (bool, error) {
+	return b.processEmail(ctx, sender, owner, nil)
+}
+
+func (b *Broker) processEmail(ctx context.Context, sender MailSender, owner string, observe func(bool)) (bool, error) {
 	if sender == nil || !domain.ValidUUID(owner) {
 		return false, errors.New("public email delivery is not configured")
 	}
@@ -78,6 +82,9 @@ func (b *Broker) ProcessEmail(ctx context.Context, sender MailSender, owner stri
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		err := b.repository.FinishPublicEmailDelivery(writeCtx, c.ID, owner, state)
+		if observe != nil {
+			observe(state == domain.PublicChallengeDelivered && err == nil)
+		}
 		if state != domain.PublicChallengeDelivered || err != nil {
 			b.logDelivery(writeCtx, stage, state, cause, err)
 		}
@@ -120,6 +127,9 @@ func (b *Broker) ProcessEmail(ctx context.Context, sender MailSender, owner stri
 		writeCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer stop()
 		deferErr := b.repository.DeferPublicEmailDelivery(writeCtx, c.ID, owner, b.now().UTC().Add(5*time.Minute))
+		if observe != nil {
+			observe(false)
+		}
 		b.logDelivery(writeCtx, deliverySMTP, domain.PublicChallengeRequested, err, deferErr)
 		return true, deferErr
 	}

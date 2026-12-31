@@ -247,6 +247,9 @@ func TestRegistrationCapabilityPreflightHeadAndExactOrigins(t *testing.T) {
 			if tc.method == "OPTIONS" && tc.status == 204 && w.Body.Len() != 0 {
 				t.Fatal("preflight returned a response body")
 			}
+			if tc.method == "OPTIONS" && tc.status == 204 && w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("preflight Cache-Control = %q, want no-store", w.Header().Get("Cache-Control"))
+			}
 		})
 	}
 }

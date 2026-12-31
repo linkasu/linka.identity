@@ -29,7 +29,7 @@ func TestGetPublicConsentNoBodyOrQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	credential, _, _ := signer.SignRefresh(product, key, "base2026-07-19-v3", 24*time.Hour)
-	handler := New(nil, nil, signer, nil, generator, nil, broker, nil, nil, nil, false, time.Minute, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := New(nil, nil, signer, nil, generator, nil, broker, nil, nil, nil, false, time.Minute, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	path := "/v1/public/installations/telemetry-preference"
 	for _, test := range []struct {
 		path, body, bearer string

@@ -20,6 +20,12 @@ type publicAuthLimit struct {
 	Max    uint64
 }
 
+const publicAuthLimitAggregateSQL = `
+			DECLARE $bucket AS Utf8;
+			DECLARE $from AS Timestamp;
+			SELECT COUNT(*), MIN(created_at) FROM public_auth_events
+			WHERE bucket = $bucket AND created_at >= $from;`
+
 type PublicRateLimitError struct {
 	RetryAt time.Time
 }
@@ -51,11 +57,7 @@ func consumePublicAuthLimits(ctx context.Context, tx query.TxActor, now time.Tim
 	now = now.UTC().Truncate(time.Microsecond)
 	var retryAt time.Time
 	for _, limit := range limits {
-		row, err := tx.QueryRow(ctx, `
-			DECLARE $bucket AS Utf8;
-			DECLARE $from AS Timestamp;
-			SELECT COUNT(*), MIN(created_at) FROM public_auth_events
-			WHERE bucket = $bucket AND created_at >= $from;`,
+		row, err := tx.QueryRow(ctx, publicAuthLimitAggregateSQL,
 			query.WithParameters(ydb.ParamsBuilder().
 				Param("$bucket").Text(limit.Bucket).
 				Param("$from").Timestamp(now.Add(-limit.Window)).Build()))
