@@ -92,3 +92,13 @@
 4. Установка обновления не стирает данные; до OTP gate закрыт, после OTP локальная работа сохраняется без сети и при истёкшей online-сессии. Проверить secure storage failure и stale responses на каждой платформе.
 5. Проверены реальный sender, provider quotas, растягивание очереди, claim-time OTP deadline и общий темп. Реальный letter/OTP smoke **отложен пользователем и остаётся обязательным непройденным gate**; локальные тесты его не заменяют. Действующие 200 писем/rolling 24h и 1/s не являются подтверждением достаточной мощности для массового rollout. Не включать массово и не выпускать app-blocking updates до допуска. Marketing campaigns и первая историческая рассылка остаются отдельно выключенными (`false`) по решению пользователя.
 6. Для Paper Board сохраняется policy gate, Покажи KMP — за подтверждением canonical repo. Не выпускать блокирующие обновления приложений до работающего I1 и обязательных проверок.
+
+## Receipt interoperability: синтетический корпус
+
+Канонический публичный корпус — [`internal/token/testdata/registration_receipt_v1.json`](../internal/token/testdata/registration_receipt_v1.json), SHA256 `bb626ba6d3b8de57e5b4a55e4ac710cd73e4315665b61537cf3e77f5b8c1c0c3`. Формат закреплён существующим Identity commit `bfc4587c0ed8caf8172f15b369df1afa21e1cb90`, tree `9539a8984356615ccfb2ca03308fa6d32e7e422d`. Только public toy seed существующего `accountTestSigner` (32 байта `0x07`, `kid: test`, issuer `identity.test`; чужая подпись — toy seed `0x08`), вымышленные aliases и публичный JWK без private fields: это не production keys или trust store.
+
+- `valid`: server receipt и context binding приняты.
+- `wrong_issuer`, `wrong_audience`, `wrong_key`, `unknown_kid`: server receipt и context binding отвергнуты.
+- `wrong_product`, `wrong_installation`: raw Go `VerifyRegistrationReceipt` принимает подписанную квитанцию; caller отвергает её по точному product/installation binding.
+
+Корпус сгенерирован OpenSSL; [`TestRegistrationReceiptContractVectors`](../internal/token/registration_receipt_vectors_test.go) должен независимо подтвердить побайтовое равенство существующему Go `signPayload`, verification и отсутствие expiry при Unix 1/4000000000. Это станет квалификацией только после успешного hosted CI точного source head. Планируемый клиентский тест Looks `src/electron/tests/unit/account-receipt-contract.spec.ts` с идентичной копией `src/electron/tests/fixtures/account-contract.json` пока не заявлен merged или qualified. Source/client interoperability не доказывает реальный OTP, shipping strict parser или реализацию защищённого cache и не включает клиентский gate.
