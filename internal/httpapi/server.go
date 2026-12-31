@@ -72,7 +72,10 @@ func New(database *store.Store, identities *service.IdentityService, tokens *tok
 	mux.HandleFunc("GET /readyz", server.ready)
 	mux.HandleFunc("GET /.well-known/jwks.json", server.jwks)
 	mux.Handle("GET /v1/public/registration-capability", server.public(http.HandlerFunc(server.publicRegistrationCapability)))
-	mux.Handle("OPTIONS /v1/public/registration-capability", server.public(http.HandlerFunc(server.publicPreflight)))
+	mux.Handle("OPTIONS /v1/public/registration-capability", server.public(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		server.publicPreflight(w, r)
+	})))
 	if publicBroker != nil {
 		mux.Handle("POST /v1/public/installations", server.public(http.HandlerFunc(server.registerPublicInstallation)))
 		mux.Handle("OPTIONS /v1/public/installations", server.public(http.HandlerFunc(server.publicPreflight)))
