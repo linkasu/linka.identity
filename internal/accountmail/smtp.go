@@ -30,6 +30,12 @@ func (s SMTP) Send(ctx context.Context, to, subject, body string) error {
 	if err != nil {
 		return &DeliveryError{Stage: "config", cause: err}
 	}
+	return s.withClient(ctx, host, func(client *smtp.Client) error {
+		return submit(client, s.From, to, message)
+	})
+}
+
+func (s SMTP) withClient(ctx context.Context, host string, action func(*smtp.Client) error) error {
 	timeout := s.Timeout
 	if timeout <= 0 || timeout > 10*time.Second {
 		timeout = 10 * time.Second
@@ -59,25 +65,38 @@ func (s SMTP) Send(ctx context.Context, to, subject, body string) error {
 			return &DeliveryError{Stage: "auth", cause: err}
 		}
 	}
-	return submit(client, s.From, to, message)
+	return action(client)
+}
+
+func (s SMTP) validateConfig() (string, error) {
+	host, port, err := net.SplitHostPort(s.Addr)
+	if err != nil || host == "" || port == "" {
+		return "", errors.New("invalid SMTP address")
+	}
+	if (s.User == "") != (s.Password == "") {
+		return "", errors.New("incomplete SMTP credentials")
+	}
+	if strings.IndexFunc(s.From, unicode.IsControl) >= 0 {
+		return "", errors.New("invalid mailbox")
+	}
+	parsed, err := mail.ParseAddress(s.From)
+	if err != nil || parsed.Name != "" || parsed.Address != s.From {
+		return "", errors.New("invalid mailbox")
+	}
+	return host, nil
 }
 
 func (s SMTP) prepare(to, subject, body string) (string, []byte, error) {
-	host, port, err := net.SplitHostPort(s.Addr)
-	if err != nil || host == "" || port == "" {
-		return "", nil, errors.New("invalid SMTP address")
+	host, err := s.validateConfig()
+	if err != nil {
+		return "", nil, err
 	}
-	if (s.User == "") != (s.Password == "") {
-		return "", nil, errors.New("incomplete SMTP credentials")
+	if strings.IndexFunc(to, unicode.IsControl) >= 0 {
+		return "", nil, errors.New("invalid mailbox")
 	}
-	for _, address := range []string{s.From, to} {
-		if strings.IndexFunc(address, unicode.IsControl) >= 0 {
-			return "", nil, errors.New("invalid mailbox")
-		}
-		parsed, err := mail.ParseAddress(address)
-		if err != nil || parsed.Name != "" || parsed.Address != address {
-			return "", nil, errors.New("invalid mailbox")
-		}
+	parsed, err := mail.ParseAddress(to)
+	if err != nil || parsed.Name != "" || parsed.Address != to {
+		return "", nil, errors.New("invalid mailbox")
 	}
 	if !utf8.ValidString(subject) || subject == "" || utf8.RuneCountInString(subject) > 200 || strings.ContainsAny(subject, "\r\n\x00") {
 		return "", nil, errors.New("invalid subject")
@@ -107,7 +126,7 @@ type DeliveryError struct {
 
 func (e *DeliveryError) Error() string {
 	switch e.Stage {
-	case "config", "connect", "greet", "tls", "auth", "mail", "recipient", "data", "write", "accept":
+	case "config", "connect", "greet", "tls", "auth", "mail", "recipient", "data", "write", "accept", "quit":
 		return "account mail: " + e.Stage + " failed"
 	default:
 		return "account mail: delivery failed"
