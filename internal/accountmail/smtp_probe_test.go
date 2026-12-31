@@ -142,7 +142,13 @@ func TestSMTPProbeProtocol(t *testing.T) {
 			err := f.sender().Probe(ctx)
 			cancel()
 			<-cancelled
-			assertProbeError(t, err, stage)
+			wantStage := stage
+			var delivery *DeliveryError
+			// Accept may signal cancellation before DialContext returns.
+			if stage == "greet" && errors.As(err, &delivery) && delivery.Stage == "connect" {
+				wantStage = "connect"
+			}
+			assertProbeError(t, err, wantStage)
 			if time.Since(start) > time.Second {
 				t.Fatal("cancellation did not promptly close the session")
 			}
