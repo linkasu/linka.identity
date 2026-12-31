@@ -90,7 +90,7 @@ func TestMessageMIME(t *testing.T) {
 
 func TestErrorSanitization(t *testing.T) {
 	cause := errors.New("password recipient@example.org")
-	for _, stage := range []string{"config", "connect", "greet", "tls", "auth", "mail", "recipient", "data", "write", "accept", "recipient@example.org"} {
+	for _, stage := range []string{"config", "connect", "greet", "tls", "auth", "mail", "recipient", "data", "write", "accept", "quit", "recipient@example.org"} {
 		err := &DeliveryError{Stage: stage, cause: cause}
 		if strings.Contains(err.Error(), "@") || strings.Contains(err.Error(), "password") {
 			t.Fatal("unsafe error")
