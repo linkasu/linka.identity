@@ -63,7 +63,7 @@ func TestPublicConsentAndPrivateIssuerIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := New(db, nil, signer, authenticator, generator, map[string]string{product: "metric"}, broker, nil, nil, nil, false, time.Minute, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := New(db, nil, signer, authenticator, generator, map[string]string{product: "metric"}, broker, nil, nil, nil, false, time.Minute, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	input := installationbroker.RegisterInput{RequestID: root, ProductID: product, Platform: "android", Preference: "allowed", PolicyVersion: "base2026-07-19-v3", RecordedAt: time.Now().UTC().Truncate(time.Millisecond)}
 	registered, err := broker.Register(ctx, input)
 	if err != nil {

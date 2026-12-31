@@ -68,7 +68,7 @@ func (f *fakePublicAccounts) DeletionStatus(_ context.Context, credential string
 }
 
 func accountHandler(module PublicAccountBroker, logs *bytes.Buffer) http.Handler {
-	return New(nil, nil, nil, nil, nil, nil, nil, module, nil, map[string]struct{}{"https://linka.su": {}}, false, time.Minute, slog.New(slog.NewJSONHandler(logs, nil)))
+	return New(nil, nil, nil, nil, nil, nil, nil, module, nil, map[string]struct{}{"https://linka.su": {}}, false, time.Minute, slog.New(slog.NewJSONHandler(logs, nil)), nil)
 }
 
 func accountRequest(handler http.Handler, method, path, body, credential string) *httptest.ResponseRecorder {

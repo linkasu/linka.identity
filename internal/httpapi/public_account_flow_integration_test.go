@@ -145,7 +145,7 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	handler := New(database, identities, signer, authenticator, aliases, map[string]string{product: products[product].Audience}, installations, accounts, directory, map[string]struct{}{origin: {}}, false, time.Minute, slog.New(slog.NewJSONHandler(&logs, nil)))
+	handler := New(database, identities, signer, authenticator, aliases, map[string]string{product: products[product].Audience}, installations, accounts, directory, map[string]struct{}{origin: {}}, false, time.Minute, slog.New(slog.NewJSONHandler(&logs, nil)), nil)
 	request := func(method, path, credential, requestOrigin string, input any, want int, output any) *httptest.ResponseRecorder {
 		t.Helper()
 		body, err := json.Marshal(input)

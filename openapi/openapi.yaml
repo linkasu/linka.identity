@@ -81,6 +81,93 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /v1/public/registration-capability:
+    get:
+      operationId: getPublicRegistrationCapability
+      summary: Read a fail-closed registration availability snapshot
+      description: >-
+        No Bearer, cookies or request body. Exactly one product_id and one
+        policy_version are accepted; duplicate, extra or malformed query keys
+        return 400. A valid but disallowed product/policy returns available false
+        without disclosing allowlists. Activation is explicitly default off and
+        requires separate deployed-flow/provider-capacity qualification.
+        Enabled checks use fresh instance-local worker observations, read-only
+        schema/rolling-quota aggregates and a no-send SMTP TLS/AUTH probe.
+        Unknown, busy, stale, failed, cancelled or timed-out prerequisites return
+        available false. The cooperative total budget is two seconds; a positive
+        result is not a reservation, global worker guarantee or mailbox delivery
+        proof. No delivery job, auth quota or persisted health state is written.
+        There is no positive cache. HEAD returns 405 before readiness work.
+      security: []
+      parameters:
+        - in: query
+          name: product_id
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-z][a-z0-9_-]{1,63}$"
+        - in: query
+          name: policy_version
+          required: true
+          description: Canonically trimmed UTF-8; no at sign or Unicode controls.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+      responses:
+        "200":
+          description: Advisory snapshot; Cache-Control no-store on every response.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [contract_version, product_id, policy_version, registration_available, account_contract_version]
+                properties:
+                  contract_version:
+                    type: integer
+                    const: 1
+                  product_id:
+                    type: string
+                  policy_version:
+                    type: string
+                  registration_available:
+                    type: boolean
+                  account_contract_version:
+                    type: integer
+                    const: 1
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          description: Capability budget is one request per instance per 30 seconds; shared public request budget also applies.
+          headers:
+            Retry-After:
+              description: 30 for capability budget, 1 for the existing shared public budget.
+              schema:
+                type: integer
+                enum: [1, 30]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    options:
+      summary: Public registration capability CORS preflight
+      description: Exact allowed origins only; accepts the GET query without readiness work or a probe. No cookies or Access-Control-Allow-Credentials.
+      security: []
+      responses:
+        "204":
+          description: Preflight accepted; Cache-Control no-store.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
   /v1/public/installations:
     post:
       operationId: registerPublicInstallation

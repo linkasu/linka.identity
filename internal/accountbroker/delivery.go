@@ -52,6 +52,10 @@ func (b *Broker) logDelivery(ctx context.Context, stage deliveryStage, outcome d
 // ProcessEmail processes at most one durable job. Unknown SMTP outcomes are never
 // retried; a valid code can still prove receipt without an SMTP acknowledgement.
 func (b *Broker) ProcessEmail(ctx context.Context, sender MailSender, owner string) (bool, error) {
+	return b.processEmail(ctx, sender, owner, nil)
+}
+
+func (b *Broker) processEmail(ctx context.Context, sender MailSender, owner string, observe func(bool)) (bool, error) {
 	if sender == nil || !domain.ValidUUID(owner) {
 		return false, errors.New("public email delivery is not configured")
 	}
@@ -71,6 +75,9 @@ func (b *Broker) ProcessEmail(ctx context.Context, sender MailSender, owner stri
 		return false, err
 	}
 	if c.State != domain.PublicChallengeDelivering {
+		if observe != nil && (c.State == domain.PublicChallengeDeliveryFailed || c.State == domain.PublicChallengeDeliveryUncertain) {
+			observe(false)
+		}
 		return true, nil
 	}
 	finish := func(state domain.PublicChallengeState, stage deliveryStage, cause error) error {
@@ -78,6 +85,19 @@ func (b *Broker) ProcessEmail(ctx context.Context, sender MailSender, owner stri
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		err := b.repository.FinishPublicEmailDelivery(writeCtx, c.ID, owner, state)
+		if observe != nil {
+			if state != domain.PublicChallengeDelivered || err != nil {
+				observe(false)
+			} else {
+				saved, readErr := b.repository.PublicEmailChallenge(writeCtx, c.ID)
+				switch {
+				case readErr != nil || saved.State == domain.PublicChallengeDeliveryFailed || saved.State == domain.PublicChallengeDeliveryUncertain:
+					observe(false)
+				case saved.State == domain.PublicChallengeDelivered:
+					observe(true)
+				}
+			}
+		}
 		if state != domain.PublicChallengeDelivered || err != nil {
 			b.logDelivery(writeCtx, stage, state, cause, err)
 		}
@@ -111,6 +131,9 @@ func (b *Broker) ProcessEmail(ctx context.Context, sender MailSender, owner stri
 		return true, err
 	}
 	if live.State != domain.PublicChallengeDelivering || live.MailClaimToken == nil || *live.MailClaimToken != owner || live.MailClaimUntil == nil || !b.now().UTC().Before(*live.MailClaimUntil) || !b.now().UTC().Before(live.ExpiresAt) {
+		if observe != nil && (live.State == domain.PublicChallengeDeliveryFailed || live.State == domain.PublicChallengeDeliveryUncertain) {
+			observe(false)
+		}
 		return true, nil
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -120,6 +143,9 @@ func (b *Broker) ProcessEmail(ctx context.Context, sender MailSender, owner stri
 		writeCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer stop()
 		deferErr := b.repository.DeferPublicEmailDelivery(writeCtx, c.ID, owner, b.now().UTC().Add(5*time.Minute))
+		if observe != nil {
+			observe(false)
+		}
 		b.logDelivery(writeCtx, deliverySMTP, domain.PublicChallengeRequested, err, deferErr)
 		return true, deferErr
 	}

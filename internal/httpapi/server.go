@@ -26,22 +26,24 @@ import (
 const maxRequestBody = 64 << 10
 
 type Server struct {
-	store               *store.Store
-	identities          *service.IdentityService
-	tokens              *token.Signer
-	authenticator       *authz.Authenticator
-	pairwise            *pairwise.Generator
-	products            map[string]string
-	publicBroker        *installationbroker.Broker
-	publicAccounts      PublicAccountBroker
-	directory           ProductDirectory
-	publicOrigins       map[string]struct{}
-	publicRequestLimit  *tokenBucket
-	publicRegisterLimit *tokenBucket
-	requireOutbox       bool
-	outboxMaxAge        time.Duration
-	logger              *slog.Logger
-	now                 func() time.Time
+	store                       *store.Store
+	identities                  *service.IdentityService
+	tokens                      *token.Signer
+	authenticator               *authz.Authenticator
+	pairwise                    *pairwise.Generator
+	products                    map[string]string
+	publicBroker                *installationbroker.Broker
+	publicAccounts              PublicAccountBroker
+	directory                   ProductDirectory
+	publicOrigins               map[string]struct{}
+	publicRequestLimit          *tokenBucket
+	publicRegisterLimit         *tokenBucket
+	registrationAvailability    RegistrationAvailability
+	registrationCapabilityLimit *tokenBucket
+	requireOutbox               bool
+	outboxMaxAge                time.Duration
+	logger                      *slog.Logger
+	now                         func() time.Time
 }
 
 type contextKey string
@@ -51,22 +53,29 @@ const principalKey contextKey = "principal"
 
 func New(database *store.Store, identities *service.IdentityService, tokens *token.Signer, authenticator *authz.Authenticator,
 	pairwiseIDs *pairwise.Generator, products map[string]string, publicBroker *installationbroker.Broker, publicAccounts PublicAccountBroker, directory ProductDirectory, publicOrigins map[string]struct{},
-	requireOutbox bool, outboxMaxAge time.Duration, logger *slog.Logger) http.Handler {
+	requireOutbox bool, outboxMaxAge time.Duration, logger *slog.Logger, registrationAvailability RegistrationAvailability) http.Handler {
 	server := &Server{
 		store: database, identities: identities, tokens: tokens,
 		authenticator: authenticator, pairwise: pairwiseIDs, products: products,
 		publicBroker: publicBroker, publicAccounts: publicAccounts, publicOrigins: publicOrigins,
 		directory:     directory,
 		requireOutbox: requireOutbox, outboxMaxAge: outboxMaxAge, logger: logger, now: time.Now,
+		registrationAvailability:    registrationAvailability,
+		registrationCapabilityLimit: newTokenBucket(1, 30*time.Second),
+		publicRequestLimit:          newTokenBucket(60, time.Second),
 	}
 	if publicBroker != nil || publicAccounts != nil {
-		server.publicRequestLimit = newTokenBucket(60, time.Second)
 		server.publicRegisterLimit = newTokenBucket(6, 10*time.Second)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", server.health)
 	mux.HandleFunc("GET /readyz", server.ready)
 	mux.HandleFunc("GET /.well-known/jwks.json", server.jwks)
+	mux.Handle("GET /v1/public/registration-capability", server.public(http.HandlerFunc(server.publicRegistrationCapability)))
+	mux.Handle("OPTIONS /v1/public/registration-capability", server.public(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		server.publicPreflight(w, r)
+	})))
 	if publicBroker != nil {
 		mux.Handle("POST /v1/public/installations", server.public(http.HandlerFunc(server.registerPublicInstallation)))
 		mux.Handle("OPTIONS /v1/public/installations", server.public(http.HandlerFunc(server.publicPreflight)))

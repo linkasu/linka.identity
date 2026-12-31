@@ -137,6 +137,7 @@ func run(logger *slog.Logger) error {
 	identityService := service.NewIdentityServiceWithVerification(database, envelope, indexer, cfg.MinorCrossProductLinking, cfg.EmailVerificationTTL)
 	var publicAccounts *accountbroker.Broker
 	var deliveryWorker *accountbroker.DeliveryWorker
+	var publicRegistrationAvailability httpapi.RegistrationAvailability
 	if cfg.PublicAccounts.Enabled {
 		if err := database.ValidatePublicOTPKeyID(ctx, cfg.PublicAccounts.OTPKeyID, time.Now().UTC()); err != nil {
 			return fmt.Errorf("public OTP-key rotation guard: %w", err)
@@ -148,11 +149,21 @@ func run(logger *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("public product account broker: %w", err)
 		}
-		deliveryWorker, err = accountbroker.NewDeliveryWorker(publicAccounts, accountmail.SMTP{Addr: cfg.PublicAccounts.SMTPAddr,
-			User: cfg.PublicAccounts.SMTPUser, Password: cfg.PublicAccounts.SMTPPassword, From: cfg.PublicAccounts.SMTPFrom, Timeout: 10 * time.Second}, logger)
+		smtp := accountmail.SMTP{Addr: cfg.PublicAccounts.SMTPAddr,
+			User: cfg.PublicAccounts.SMTPUser, Password: cfg.PublicAccounts.SMTPPassword, From: cfg.PublicAccounts.SMTPFrom, Timeout: 10 * time.Second}
+		deliveryWorker, err = accountbroker.NewDeliveryWorker(publicAccounts, smtp, logger)
 		if err != nil {
 			return err
 		}
+		publicRegistrationAvailability = registrationAvailability(
+			cfg.PublicAccounts.Enabled && cfg.PublicAccounts.RegistrationCapabilityEnabled,
+			cfg.PublicAccounts.Products, cfg.PublicAccounts.PolicyVersion,
+			func(ctx context.Context) error {
+				if err := database.Ready(ctx); err != nil {
+					return err
+				}
+				return database.PublicRegistrationQuotaReady(ctx, uint64(cfg.PublicAccounts.DailyLimit))
+			}, deliveryWorker.RegistrationStatus, smtp.Probe)
 	}
 	outboxWorker := outbox.New(database, cfg.OutboxURL, tokenSigner, products, cfg.OutboxPollInterval, cfg.OutboxMaxAttempts, logger)
 	privacyWorker := privacyworker.New(database, cfg.OutboxPollInterval, cfg.OutboxMaxAttempts, logger)
@@ -166,7 +177,7 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("product directory: %w", err)
 	}
 	apiHandler := httpapi.New(database, identityService, tokenSigner, authenticator, pairwiseIDs, products, publicBroker, accountRoutes, directory, cfg.PublicAllowedOrigins,
-		cfg.RequireOutboxDelivery, cfg.OutboxReadinessMaxAge, logger)
+		cfg.RequireOutboxDelivery, cfg.OutboxReadinessMaxAge, logger, publicRegistrationAvailability)
 	handler := http.NewServeMux()
 	var registrationProcessor workertick.Processor
 	if deliveryWorker != nil {
