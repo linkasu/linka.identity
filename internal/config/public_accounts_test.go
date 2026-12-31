@@ -187,3 +187,58 @@ func TestLoadPublicAccountsBoundariesAndOperatorRegistry(t *testing.T) {
 		t.Fatal("account configuration changed legacy token TTL")
 	}
 }
+
+func TestLoadPublicRegistrationCapabilityFlag(t *testing.T) {
+	for _, accountsEnabled := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, value string
+			present     bool
+			want        bool
+			invalid     bool
+		}{
+			{name: "default false"},
+			{name: "explicit true", value: "true", present: true, want: true},
+			{name: "explicit false", value: "false", present: true},
+			{name: "invalid", value: "private-invalid-canary", present: true, invalid: true},
+			{name: "empty", present: true, invalid: true},
+			{name: "spaced", value: " true ", present: true, invalid: true},
+		} {
+			mode := "accounts off/"
+			if accountsEnabled {
+				mode = "accounts on/"
+			}
+			t.Run(mode+tc.name, func(t *testing.T) {
+				values := publicAccountValues()
+				if !accountsEnabled {
+					values["PUBLIC_ACCOUNT_ENABLED"] = "false"
+					values["PUBLIC_ACCOUNT_OTP_KEY_BASE64"] = "invalid-disabled-key"
+					values["PUBLIC_ACCOUNT_SMTP_ADDR"] = "invalid-disabled-address"
+					values["PUBLIC_ACCOUNT_SMTP_PASSWORD"] = "disabled-password-canary"
+				}
+				if tc.present {
+					values["PUBLIC_REGISTRATION_CAPABILITY_ENABLED"] = tc.value
+				}
+				cfg, err := load(mapLookup(values))
+				if tc.invalid {
+					if err == nil || !strings.Contains(err.Error(), "PUBLIC_REGISTRATION_CAPABILITY_ENABLED") {
+						t.Fatal("invalid flag must fail even with accounts off")
+					}
+					if strings.Contains(err.Error(), "private-invalid-canary") || strings.Contains(err.Error(), "disabled-password-canary") {
+						t.Fatal("flag error exposed a configured value")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal("valid flag rejected")
+				}
+				if cfg.PublicAccounts.RegistrationCapabilityEnabled != tc.want || cfg.PublicAccounts.Enabled != accountsEnabled {
+					t.Fatal("capability default/flag or account enablement changed")
+				}
+				if !accountsEnabled && (len(cfg.PublicAccounts.OTPKey) != 0 || cfg.PublicAccounts.SMTPAddr != "" ||
+					cfg.PublicAccounts.SMTPUser != "" || cfg.PublicAccounts.SMTPPassword != "" || cfg.PublicAccounts.SMTPFrom != "") {
+					t.Fatal("capability flag parsed or exposed disabled credentials")
+				}
+			})
+		}
+	}
+}
