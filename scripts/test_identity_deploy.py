@@ -119,20 +119,72 @@ class IdentityDeployTests(unittest.TestCase):
                     "YDB_ENDPOINT", "YDB_DATABASE", "EMAIL_KEY_ACTIVE_ID", "PUBLIC_INSTALLATION_PRODUCTS",
                     "PUBLIC_INSTALLATION_POLICY_VERSION", "YC_LOCKBOX_SECRET_ID", "YC_LOCKBOX_SECRET_VERSION_ID")})
                 env.update(PUBLIC_ACCOUNT_ENABLED="false", PUBLIC_ACCOUNT_POLICY_VERSION="product-registration-v1",
-                           PUBLIC_ACCOUNT_OTP_KEY_ID="otp-v1")
+                           PUBLIC_ACCOUNT_OTP_KEY_ID="otp-v1", PUBLIC_REGISTRATION_CAPABILITY_ENABLED="false")
             env.update(overrides)
             result = subprocess.run(["bash", "-eo", "pipefail", "-c", script("Deploy immutable revision")],
                                     env=env, capture_output=True, text=True)
             return result, json.loads(output.read_text()) if output.exists() else None
 
     def test_maintenance_has_only_minimal_runtime_env_and_no_secret_refs(self):
-        result, args = self.deploy_args("maintenance")
+        for enabled in ("false", "true"):
+            with self.subTest(capability=enabled):
+                result, args = self.deploy_args("maintenance", PUBLIC_REGISTRATION_CAPABILITY_ENABLED=enabled)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("--secret", args)
+                environments = [args[i + 1] for i, arg in enumerate(args) if arg == "--environment"]
+                self.assertEqual(environments, ["HTTP_ADDR=:8080,DEPLOYMENT_ENVIRONMENT=production",
+                                                "IDENTITY_MAINTENANCE_MODE=true"])
+                self.assertIn("runtime", args)
+
+    def test_registration_capability_input_defaults_off(self):
+        triggers = WORKFLOW.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertRegex(
+            triggers,
+            r"(?m)^      registration_capability:\n"
+            r"(?:        [^\n]*\n)*        type: boolean\n"
+            r"(?:        [^\n]*\n)*        default: false\n"
+            r"(?:        [^\n]*\n)*        required: false\n",
+        )
+        self.assertIn(
+            "          PUBLIC_REGISTRATION_CAPABILITY_ENABLED: "
+            "${{ inputs.registration_capability && 'true' || 'false' }}\n",
+            step("Deploy immutable revision"),
+        )
+        result, args = self.deploy_args("normal")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("--secret", args)
-        environments = [args[i + 1] for i, arg in enumerate(args) if arg == "--environment"]
-        self.assertEqual(environments, ["HTTP_ADDR=:8080,DEPLOYMENT_ENVIRONMENT=production",
-                                        "IDENTITY_MAINTENANCE_MODE=true"])
-        self.assertIn("runtime", args)
+        self.assertIn("PUBLIC_REGISTRATION_CAPABILITY_ENABLED=false", args)
+
+    def test_registration_capability_normal_boolean_is_independent_of_accounts(self):
+        for enabled in ("false", "true"):
+            with self.subTest(capability=enabled):
+                result, args = self.deploy_args("normal", PUBLIC_REGISTRATION_CAPABILITY_ENABLED=enabled)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                environments = [args[i + 1] for i, arg in enumerate(args) if arg == "--environment"]
+                pairs = [pair for environment in environments for pair in environment.split(",")]
+                self.assertEqual(
+                    [pair for pair in pairs if pair.startswith("PUBLIC_REGISTRATION_CAPABILITY_ENABLED=")],
+                    ["PUBLIC_REGISTRATION_CAPABILITY_ENABLED=" + enabled],
+                )
+                self.assertEqual([pair for pair in pairs if pair.startswith("PUBLIC_ACCOUNT_ENABLED=")],
+                                 ["PUBLIC_ACCOUNT_ENABLED=false"])
+                secrets = [args[i + 1] for i, arg in enumerate(args) if arg == "--secret"]
+                self.assertEqual(secrets, [
+                    f"environment-variable={env},id=configured,version-id=configured,key={key}"
+                    for env, key in (
+                        ("WORKLOADS_JSON", "workloads_json"), ("PRODUCTS_JSON", "products_json"),
+                        ("PAIRWISE_ID_KEY_BASE64", "pairwise_id_key_base64"),
+                        ("EMAIL_YC_KMS_KEYS_JSON", "email_yc_kms_keys_json"),
+                        ("BLIND_INDEX_KEYS_JSON", "blind_index_keys_json"),
+                        ("TOKEN_SIGNING_KEYS_JSON", "token_signing_keys_json"),
+                    )
+                ])
+
+    def test_registration_capability_rejects_noncanonical_values_before_yc(self):
+        for value in ("", "yes", " true ", "true,PUBLIC_ACCOUNT_ENABLED=true", "$(exit 99)", "true\n"):
+            with self.subTest(capability=value):
+                result, args = self.deploy_args("normal", PUBLIC_REGISTRATION_CAPABILITY_ENABLED=value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIsNone(args)
 
     def test_normal_preserves_core_refs_and_fixed_budget(self):
         policies = 'one=v1;two=v2;$(exit 99)'
