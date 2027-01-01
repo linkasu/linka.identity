@@ -1,4 +1,4 @@
-"""Deployment contract checks; execute only extracted bash with a local YC stub."""
+"""Deployment contract checks; extracted bash uses local YC/Docker stubs and real jq."""
 
 import json
 import os
@@ -11,6 +11,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github/workflows/deploy-yc.yml").read_text()
+INDEX_DIGEST = "sha256:" + "1" * 64
+PLATFORM_DIGEST = "sha256:" + "2" * 64
 
 
 def step(name):
@@ -57,7 +59,7 @@ class IdentityDeployTests(unittest.TestCase):
             with self.subTest(ref=ref, mode=mode):
                 result = subprocess.run(
                     ["bash", "-eo", "pipefail", "-c", script("Validate immutable inputs")],
-                    env={**os.environ, "DEPLOY_REF": ref, "IMAGE_TAG": tag,
+                    env={**os.environ, "DEPLOY_REF": ref, "IMAGE_TAG": tag, "IMAGE_DIGEST": INDEX_DIGEST,
                          "DEPLOY_MODE": mode, "IDENTITY_PUBLIC_URL": "https://example.invalid"},
                     capture_output=True,
                 )
@@ -70,6 +72,186 @@ class IdentityDeployTests(unittest.TestCase):
             self.assertNotIn("${{", body)
             syntax = subprocess.run(["bash", "-n"], input=body, capture_output=True, text=True)
             self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+    def test_image_digest_input_is_required_and_canonical(self):
+        for mode in ("normal", "maintenance"):
+            for digest in (
+                INDEX_DIGEST, None, "", "sha256:" + "1" * 63, "sha256:" + "1" * 65,
+                "SHA256:" + "a" * 64, "sha256:" + "A" * 64,
+                " " + INDEX_DIGEST, INDEX_DIGEST + " ", INDEX_DIGEST + "\n",
+                "\n" + INDEX_DIGEST, INDEX_DIGEST + "\nother",
+                "sha512:" + "1" * 64, "sha-" + "a" * 40,
+                "ghcr.io/linkasu/linka.identity@" + INDEX_DIGEST,
+                "$(exit 0)", INDEX_DIGEST + ",PUBLIC_ACCOUNT_ENABLED=true",
+            ):
+                with self.subTest(mode=mode, digest=digest):
+                    env = {**os.environ, "DEPLOY_REF": "a" * 40, "IMAGE_TAG": "sha-" + "a" * 40,
+                           "DEPLOY_MODE": mode, "IDENTITY_PUBLIC_URL": "https://example.invalid"}
+                    env.pop("IMAGE_DIGEST", None)
+                    if digest is not None:
+                        env["IMAGE_DIGEST"] = digest
+                    result = subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", script("Validate immutable inputs")],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, digest == INDEX_DIGEST, result.stderr)
+        inputs = WORKFLOW.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertRegex(inputs, r"(?m)^      image_digest:\n")
+        digest_input = re.search(r"(?m)^      image_digest:\n((?:        .*\n)*)", inputs).group(1)
+        self.assertIn("        type: string\n", digest_input)
+        self.assertIn("        required: true\n", digest_input)
+        self.assertNotIn("default:", digest_input)
+        deploy = WORKFLOW.split("  deploy:\n", 1)[1]
+        self.assertIn("      IMAGE_DIGEST: ${{ inputs.image_digest }}\n", deploy)
+        for operational in ("actions/checkout", "Install YC CLI", "Configure service account",
+                            "Mirror immutable image"):
+            self.assertLess(deploy.index("Validate immutable inputs"), deploy.index(operational))
+
+    def mirror(self, index, target_digest=PLATFORM_DIGEST, fail=""):
+        # Docker records argv only, ignores fake credential stdin, and rejects unknown commands.
+        with tempfile.TemporaryDirectory(prefix=".deploy-test-", dir=ROOT) as directory:
+            home = Path(directory)
+            docker = home / "docker"
+            docker.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["TEST_DOCKER_CALLS"], "a") as output:
+    output.write(json.dumps(args) + "\\n")
+source = "ghcr.io/linkasu/linka.identity@" + os.environ["TEST_PLATFORM_DIGEST"]
+target = "cr.yandex/test-registry/linka-identity:" + os.environ["IMAGE_TAG"]
+commands = {
+    "ghcr-login": ["login", "ghcr.io", "--username", "fake-actor", "--password-stdin"],
+    "yc-login": ["login", "cr.yandex", "--username", "json_key", "--password-stdin"],
+    "source-inspect": ["buildx", "imagetools", "inspect",
+                       "ghcr.io/linkasu/linka.identity@" + os.environ["IMAGE_DIGEST"], "--raw"],
+    "pull": ["pull", "--platform", "linux/amd64", source],
+    "tag": ["tag", source, target],
+    "push": ["push", "--platform", "linux/amd64", target],
+    "target-inspect": ["buildx", "imagetools", "inspect", target,
+                       "--format", "{{json .Manifest.Digest}}"],
+}
+name = next((name for name, expected in commands.items() if args == expected), None)
+if name is None:
+    sys.exit("unexpected Docker argv: " + repr(args))
+if name == os.environ["TEST_DOCKER_FAIL"]:
+    sys.exit(23)
+if name == "source-inspect":
+    sys.stdout.write(Path(os.environ["TEST_INDEX"]).read_text())
+elif name == "target-inspect":
+    sys.stdout.write(Path(os.environ["TEST_TARGET"]).read_text())
+""")
+            docker.chmod(0o700)
+            index_file, target_file = home / "index.json", home / "target.json"
+            index_file.write_text(index if isinstance(index, str) else json.dumps(index))
+            target_file.write_text(json.dumps(target_digest))
+            calls_file, output_file = home / "calls.jsonl", home / "output"
+            env = {**os.environ, "PATH": str(home) + os.pathsep + os.environ["PATH"],
+                   "IMAGE_TAG": "sha-" + "a" * 40, "IMAGE_DIGEST": INDEX_DIGEST,
+                   "GHCR_TOKEN": "fake-token", "GHCR_ACTOR": "fake-actor",
+                   "YC_SA_KEY_JSON": "fake-key", "YC_REGISTRY_ID": "test-registry",
+                   "GITHUB_OUTPUT": str(output_file), "TEST_DOCKER_CALLS": str(calls_file),
+                   "TEST_INDEX": str(index_file), "TEST_TARGET": str(target_file),
+                   "TEST_PLATFORM_DIGEST": PLATFORM_DIGEST, "TEST_DOCKER_FAIL": fail}
+            result = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", script("Mirror immutable image and resolve exact digest")],
+                env=env, capture_output=True, text=True,
+            )
+            calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
+            return result, calls, output_file.read_text() if output_file.exists() else ""
+
+    def test_mirror_preserves_approved_platform_digest(self):
+        for root_media, image_media in (
+            ("application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json"),
+            ("application/vnd.docker.distribution.manifest.list.v2+json",
+             "application/vnd.docker.distribution.manifest.v2+json"),
+        ):
+            with self.subTest(media=root_media):
+                index = {"schemaVersion": 2, "mediaType": root_media, "manifests": [
+                    {"mediaType": image_media, "digest": PLATFORM_DIGEST,
+                     "platform": {"os": "linux", "architecture": "amd64"}},
+                    {"mediaType": image_media, "digest": "sha256:" + "3" * 64,
+                     "platform": {"os": "unknown", "architecture": "unknown"},
+                     "annotations": {"vnd.docker.reference.type": "attestation-manifest"}},
+                    {"mediaType": image_media, "digest": "sha256:" + "4" * 64,
+                     "platform": {"os": "linux", "architecture": "arm64"}},
+                ]}
+                result, calls, output = self.mirror(index)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                source = "ghcr.io/linkasu/linka.identity@" + PLATFORM_DIGEST
+                target = "cr.yandex/test-registry/linka-identity:sha-" + "a" * 40
+                self.assertEqual(calls, [
+                    ["login", "ghcr.io", "--username", "fake-actor", "--password-stdin"],
+                    ["login", "cr.yandex", "--username", "json_key", "--password-stdin"],
+                    ["buildx", "imagetools", "inspect", "ghcr.io/linkasu/linka.identity@" + INDEX_DIGEST, "--raw"],
+                    ["pull", "--platform", "linux/amd64", source],
+                    ["tag", source, target],
+                    ["push", "--platform", "linux/amd64", target],
+                    ["buildx", "imagetools", "inspect", target, "--format", "{{json .Manifest.Digest}}"],
+                ])
+                self.assertEqual(output, "image_ref=cr.yandex/test-registry/linka-identity@" + PLATFORM_DIGEST + "\n")
+                self.assertNotEqual(INDEX_DIGEST, PLATFORM_DIGEST)
+
+    def test_mirror_rejects_unbound_artifacts(self):
+        descriptor = {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": PLATFORM_DIGEST,
+                      "platform": {"os": "linux", "architecture": "amd64"}}
+        index = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+                 "manifests": [descriptor]}
+        invalid_indexes = [
+            ("invalid-json", "{"), ("null", None), ("array", []), ("missing-root", {}),
+            ("version", {**index, "schemaVersion": 1}),
+            ("string-version", {**index, "schemaVersion": "2"}),
+            ("missing-version", {key: value for key, value in index.items() if key != "schemaVersion"}),
+            ("root-media", {**index, "mediaType": "application/octet-stream"}),
+            ("missing-root-media", {key: value for key, value in index.items() if key != "mediaType"}),
+            ("single-manifest", {"schemaVersion": 2, "mediaType": descriptor["mediaType"]}),
+            ("missing-manifests", {key: value for key, value in index.items() if key != "manifests"}),
+            ("null-manifests", {**index, "manifests": None}),
+            ("object-manifests", {**index, "manifests": {"image": descriptor}}),
+            ("zero", {**index, "manifests": []}),
+            ("duplicate", {**index, "manifests": [descriptor, descriptor]}),
+            ("duplicate-unsupported-media", {**index, "manifests": [
+                descriptor, {**descriptor, "mediaType": "application/octet-stream"}]}),
+            ("null-descriptor", {**index, "manifests": [None]}),
+            ("wrong-arch", {**index, "manifests": [{**descriptor, "platform": {"os": "linux", "architecture": "arm64"}}]}),
+            ("wrong-os", {**index, "manifests": [{**descriptor, "platform": {"os": "windows", "architecture": "amd64"}}]}),
+            ("missing-platform", {**index, "manifests": [{key: value for key, value in descriptor.items() if key != "platform"}]}),
+            ("unsupported-media", {**index, "manifests": [{**descriptor, "mediaType": index["mediaType"]}]}),
+            ("missing-media", {**index, "manifests": [{key: value for key, value in descriptor.items() if key != "mediaType"}]}),
+            ("missing-digest", {**index, "manifests": [{key: value for key, value in descriptor.items() if key != "digest"}]}),
+            ("multiple-documents", json.dumps(index) + "\n" + json.dumps(index)),
+        ]
+        for digest in (None, 42, "", "sha256:" + "A" * 64, "sha256:short", PLATFORM_DIGEST + "\n",
+                       "sha512:" + "2" * 64, " " + PLATFORM_DIGEST):
+            invalid_indexes.append(("selected-digest-" + repr(digest),
+                                    {**index, "manifests": [{**descriptor, "digest": digest}]}))
+        for name, invalid in invalid_indexes:
+            with self.subTest(index=name):
+                result, calls, output = self.mirror(invalid)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, "")
+                self.assertIn(["buildx", "imagetools", "inspect",
+                               "ghcr.io/linkasu/linka.identity@" + INDEX_DIGEST, "--raw"], calls)
+                self.assertFalse(any(call[0] in ("pull", "tag", "push") for call in calls), calls)
+        for digest in (None, 42, "", "sha256:short", "sha256:" + "A" * 64,
+                       PLATFORM_DIGEST + "\n", INDEX_DIGEST, "sha256:" + "5" * 64):
+            with self.subTest(target_digest=digest):
+                result, calls, output = self.mirror(index, target_digest=digest)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, "")
+        for failure, forbidden in (
+            ("ghcr-login", ("pull", "tag", "push")),
+            ("yc-login", ("pull", "tag", "push")),
+            ("source-inspect", ("pull", "tag", "push")),
+            ("pull", ("tag", "push")), ("tag", ("push",)),
+            ("push", ("buildx",)), ("target-inspect", ()),
+        ):
+            with self.subTest(cli_failure=failure):
+                result, calls, output = self.mirror(index, fail=failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, "")
+                after_failure = calls[3:] if failure == "push" else calls
+                self.assertFalse(any(call[0] in forbidden for call in after_failure), calls)
 
     def test_ci_exact_success_and_schema_read_only_gate(self):
         ci = step("Require successful CI for exact commit")

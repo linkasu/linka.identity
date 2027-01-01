@@ -7,7 +7,11 @@ on:
         description: Exact full lowercase commit SHA (40 hex characters)
         required: true
       image_tag:
-        description: Immutable sha-<ref> image tag
+        description: YC mirror label sha-<ref> (not source identity)
+        required: true
+      image_digest:
+        description: Approved GHCR OCI index or Docker manifest-list sha256 digest (not a platform digest)
+        type: string
         required: true
       mode:
         description: Deployment mode (schema migration is always operator-only)
@@ -60,6 +64,7 @@ jobs:
     env:
       DEPLOY_REF: ${{ inputs.ref }}
       IMAGE_TAG: ${{ inputs.image_tag }}
+      IMAGE_DIGEST: ${{ inputs.image_digest }}
       DEPLOY_MODE: ${{ inputs.mode }}
       IDENTITY_PUBLIC_URL: ${{ vars.IDENTITY_PUBLIC_URL }}
     steps:
@@ -67,6 +72,7 @@ jobs:
         run: |
           [[ "$DEPLOY_REF" =~ ^[0-9a-f]{40}$ ]] || exit 1
           test "$IMAGE_TAG" = "sha-$DEPLOY_REF"
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
           case "$DEPLOY_MODE" in normal|maintenance) ;; *) exit 1 ;; esac
           test -n "$IDENTITY_PUBLIC_URL"
       - name: Require successful CI for exact commit
@@ -107,13 +113,27 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_ACTOR" --password-stdin
           printf '%s' "$YC_SA_KEY_JSON" | docker login cr.yandex --username json_key --password-stdin
           # YC rejects BuildKit attestation manifests; provenance stays in GHCR.
-          source="ghcr.io/linkasu/linka.identity:$IMAGE_TAG"
+          digest="$(docker buildx imagetools inspect "ghcr.io/linkasu/linka.identity@$IMAGE_DIGEST" --raw | jq -ers '
+            select(length == 1) | .[0]
+            | select(.schemaVersion == 2)
+            | select(.mediaType == "application/vnd.oci.image.index.v1+json"
+                or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json")
+            | .manifests | select(type == "array")
+            | map(select(.platform.os == "linux" and .platform.architecture == "amd64"))
+            | select(length == 1) | .[0]
+            | select(.mediaType == "application/vnd.oci.image.manifest.v1+json"
+                or .mediaType == "application/vnd.docker.distribution.manifest.v2+json")
+            | .digest | select(type == "string")
+            | select(length == 71 and test("^sha256:[0-9a-f]{64}$"))
+          ')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          source="ghcr.io/linkasu/linka.identity@$digest"
           target="cr.yandex/$YC_REGISTRY_ID/linka-identity:$IMAGE_TAG"
           docker pull --platform linux/amd64 "$source"
           docker tag "$source" "$target"
           docker push --platform linux/amd64 "$target"
-          digest="$(docker buildx imagetools inspect "$target" --format '{{json .Manifest.Digest}}' | jq -er '.')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$target" --format '{{json .Manifest.Digest}}' | \
+            jq -es --arg expected "$digest" '. == [$expected]' >/dev/null
           printf 'image_ref=cr.yandex/%s/linka-identity@%s\n' "$YC_REGISTRY_ID" "$digest" >> "$GITHUB_OUTPUT"
       - name: Check schema from exact image digest without migration
         if: inputs.mode == 'normal'

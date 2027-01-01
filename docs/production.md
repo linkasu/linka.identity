@@ -30,7 +30,7 @@ Lockbox stores workload credentials, product registry, pairwise HMAC key, blind-
 
 ## Release ordering
 
-`.github/workflows/publish.yml` publishes `sha-<commit>` from the exact CI-tested commit. Deployment is manual-only, requires successful CI for the exact SHA/tag, and mirrors the image to an immutable YC digest.
+`.github/workflows/publish.yml` publishes `sha-<commit>` from the exact CI-tested commit. Manual deployment in both modes requires the exact full lowercase commit SHA, its matching `sha-<ref>` mirror label, successful CI for that SHA, and the separately approved publication's GHCR OCI index or Docker manifest-list `image_digest` (`sha256:` plus 64 lowercase hex characters). The tag is only a YC mirror label, never source identity. The workflow selects exactly one linux/amd64 image manifest from that immutable index, pulls by the selected platform digest, and emits the YC image reference only if its mirrored digest equals that platform digest. The index and platform digests are distinct; a media-type transformation or changed mirror tag fails closed rather than accepting equivalent content. Owner review must bind the exact SHA/index-digest pair to the completed publish record; this wiring does not verify attestations or qualify production.
 
 1. For a schema change, use the reviewed [write-fenced cutover procedure](public-account-release.md), native backup/restore rehearsal and a separate exact-image migrator operation.
 2. `maintenance` deploys a closed static handler without DB/KMS/SMTP/workers. It does not prove old invocations have drained; fence the retired runtime principal as well.
