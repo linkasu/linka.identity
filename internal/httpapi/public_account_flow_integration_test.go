@@ -10,9 +10,11 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -110,6 +112,9 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 	const workloadToken = "synthetic-directory-workload-token-123456789"
 	products := map[string]installationbroker.Product{product: {Audience: product + "-metrics"}}
 	allowed := map[string]struct{}{product: {}}
+	otherProduct := product + "-other"
+	products[otherProduct] = products[product]
+	allowed[otherProduct] = struct{}{}
 	provider, err := cryptokit.NewLocalAESKeyProvider("integration-kek", bytes.Repeat([]byte{1}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -145,8 +150,11 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	handler := New(database, identities, signer, authenticator, aliases, map[string]string{product: products[product].Audience}, installations, accounts, directory, map[string]struct{}{origin: {}}, false, time.Minute, slog.New(slog.NewJSONHandler(&logs, nil)), nil)
-	request := func(method, path, credential, requestOrigin string, input any, want int, output any) *httptest.ResponseRecorder {
+	newHandler := func() http.Handler {
+		return New(database, identities, signer, authenticator, aliases, map[string]string{product: products[product].Audience}, installations, accounts, directory, map[string]struct{}{origin: {}}, false, time.Minute, slog.New(slog.NewJSONHandler(&logs, nil)), nil)
+	}
+	handler := newHandler()
+	request := func(t *testing.T, handler http.Handler, method, path, credential, requestOrigin string, input any, want int, output any) *httptest.ResponseRecorder {
 		t.Helper()
 		body, err := json.Marshal(input)
 		if err != nil {
@@ -184,7 +192,7 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 	}
 	public := func(method, path, credential string, input any, want int, output any) *httptest.ResponseRecorder {
 		t.Helper()
-		return request(method, path, credential, origin, input, want, output)
+		return request(t, handler, method, path, credential, origin, input, want, output)
 	}
 	assertNullMetrics := func(w *httptest.ResponseRecorder) {
 		t.Helper()
@@ -208,9 +216,33 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 		t.Fatal("bootstrap did not persist unknown telemetry preference")
 	}
 
+	allowedBootstrap := installationbroker.RegisterInput{RequestID: newID(), ProductID: product, Platform: "web", Preference: "allowed", PolicyVersion: policy, RecordedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	var allowedInstallation installationbroker.Registration
+	public("POST", "/v1/public/installations", "", allowedBootstrap, 201, &allowedInstallation)
+	allowedContext, err := installations.AuthenticateInstallation(ctx, allowedInstallation.RefreshToken)
+	if err != nil || allowedContext.ProductID != product || allowedContext.InstallationID == "" || allowedContext.InstallationID == installationContext.InstallationID || allowedContext.InstallationKey != allowedInstallation.InstallationKey || !pairwise.Valid(allowedInstallation.InstallationKey) || allowedInstallation.InstallationKey == installation.InstallationKey || allowedInstallation.MetricsToken == nil {
+		t.Fatal("allowed fixture did not create a distinct authenticated installation")
+	}
+	metricsClaims, err := signer.VerifyForTest(allowedInstallation.MetricsToken.AccessToken)
+	if err != nil || metricsClaims.Product != product || metricsClaims.Subject != allowedInstallation.InstallationKey || metricsClaims.SubjectType != "installation" || metricsClaims.Audience != products[product].Audience || len(metricsClaims.Scopes) != 1 || metricsClaims.Scopes[0] != "telemetry:write" {
+		t.Fatal("allowed fixture metrics credential escaped its installation context")
+	}
+	var metricsResponse installationbroker.TokenResponse
+	public("POST", "/v1/public/installations/token", allowedInstallation.RefreshToken, struct{}{}, 200, &metricsResponse)
+	if metricsResponse.InstallationKey != allowedInstallation.InstallationKey || metricsResponse.Product != product || metricsResponse.MetricsToken.AccessToken == "" {
+		t.Fatal("allowed installation could not refresh its metrics credential")
+	}
+	var otherInstallation installationbroker.Registration
+	otherBootstrap := installationbroker.RegisterInput{RequestID: newID(), ProductID: otherProduct, Platform: "web", Preference: "unknown", PolicyVersion: policy, RecordedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	assertNullMetrics(public("POST", "/v1/public/installations", "", otherBootstrap, 201, &otherInstallation))
+	otherContext, err := installations.AuthenticateInstallation(ctx, otherInstallation.RefreshToken)
+	if err != nil || otherContext.ProductID != otherProduct || otherContext.TelemetryAudience != products[otherProduct].Audience || otherContext.InstallationID == "" || otherContext.InstallationID == installationContext.InstallationID || otherContext.InstallationID == allowedContext.InstallationID || otherContext.InstallationKey != otherInstallation.InstallationKey || !pairwise.Valid(otherInstallation.InstallationKey) || otherInstallation.InstallationKey == installation.InstallationKey || otherInstallation.InstallationKey == allowedInstallation.InstallationKey {
+		t.Fatal("other-product fixture did not authenticate a distinct installation")
+	}
+
 	nonce := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{6}, 32))
 	begin := accountbroker.ChallengeInput{RequestID: newID(), ProductID: product, Email: email, Purpose: accountbroker.RegistrationPurpose, ClientNonce: nonce, HolderRole: "self"}
-	request("POST", "/v1/public/email/challenges", installation.RefreshToken, "https://attacker.example.test", begin, 403, nil)
+	request(t, handler, "POST", "/v1/public/email/challenges", installation.RefreshToken, "https://attacker.example.test", begin, 403, nil)
 	var challenge accountbroker.ChallengeResponse
 	public("POST", "/v1/public/email/challenges", installation.RefreshToken, begin, 202, &challenge)
 	if challenge.ChallengeID != begin.RequestID || challenge.Status != "queued" || challenge.ContractVersion != 1 || !challenge.ExpiresAt.After(time.Now().Add(47*time.Hour)) {
@@ -254,9 +286,26 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 		t.Fatal("wrong nonce did not use generic challenge rejection")
 	}
 	proof.ClientNonce = nonce
+	t.Run("verify_installation_binding", func(t *testing.T) {
+		before, err := database.PublicEmailChallenge(ctx, challenge.ChallengeID)
+		if err != nil {
+			t.Fatal("could not snapshot live challenge")
+		}
+		w := request(t, handler, "POST", verifyPath, allowedInstallation.RefreshToken, origin, proof, 400, nil)
+		if w.Body.String() != "{\"error\":\"challenge_rejected\"}\n" {
+			t.Fatal("other installation did not use generic challenge rejection")
+		}
+		after, err := database.PublicEmailChallenge(ctx, challenge.ChallengeID)
+		if err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatal("other installation changed the original challenge")
+		}
+	})
 	var registered accountbroker.Registration
 	registrationResponse := public("POST", verifyPath, installation.RefreshToken, proof, 200, &registered)
 	assertNullMetrics(registrationResponse)
+	if registered.AccountKey == registered.InstallationKey {
+		t.Fatal("account and installation aliases must be distinct")
+	}
 	public("POST", verifyPath, installation.RefreshToken, proof, 400, nil)
 	claims, err := signer.VerifyAccountAccess(registered.AccountToken.AccessToken)
 	if err != nil || claims.Product != product || claims.Subject != registered.AccountKey || claims.Audience != token.AccountAudience || len(claims.Scopes) != 1 || claims.Scopes[0] != token.AccountScope || registered.InstallationKey != installation.InstallationKey {
@@ -286,6 +335,125 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 		}
 	}
 	update := accountbroker.ProfileInput{Version: registered.AccountProfile.Version, HolderRole: "representative", Country: "RU", Region: "RU-MOW"}
+	negativeBegin := begin
+	negativeBegin.RequestID = newID()
+	matrixHandler := newHandler()
+	for _, route := range []struct {
+		name, method, path, permitted, expectedError string
+		input                                        any
+	}{
+		{"begin", "POST", "/v1/public/email/challenges", "installation_refresh", "invalid_credential", negativeBegin},
+		{"verify", "POST", verifyPath, "installation_refresh", "invalid_credential", proof},
+		{"profile", "PUT", "/v1/public/account-profile", "account_access", "invalid_credential", update},
+		{"refresh", "POST", "/v1/public/account-sessions/refresh", "account_refresh", "invalid_credential", struct{}{}},
+		{"revoke", "POST", "/v1/public/account-sessions/revoke", "account_access", "invalid_credential", struct{}{}},
+		{"installation_token", "POST", "/v1/public/installations/token", "installation_refresh", "invalid_refresh_credential", struct{}{}},
+	} {
+		for _, credential := range []struct{ kind, value string }{
+			{"installation_refresh", installation.RefreshToken},
+			{"account_access", registered.AccountToken.AccessToken},
+			{"account_refresh", registered.RefreshToken},
+			{"receipt", registered.RegistrationReceipt},
+			{"metrics_access", allowedInstallation.MetricsToken.AccessToken},
+			{"missing", ""},
+		} {
+			if credential.kind == route.permitted {
+				continue
+			}
+			t.Run("credential_purpose/"+route.name+"/"+credential.kind, func(t *testing.T) {
+				var before store.PublicEmailChallenge
+				if route.name == "verify" {
+					var err error
+					before, err = database.PublicEmailChallenge(ctx, challenge.ChallengeID)
+					if err != nil {
+						t.Fatal("could not snapshot original challenge")
+					}
+				}
+				w := request(t, matrixHandler, route.method, route.path, credential.value, origin, route.input, 401, nil)
+				if w.Body.String() != "{\"error\":\""+route.expectedError+"\"}\n" {
+					t.Fatal("wrong-purpose credential did not use the route's generic rejection")
+				}
+				if route.name == "begin" {
+					if _, err := database.PublicEmailChallenge(ctx, negativeBegin.RequestID); !errors.Is(err, domain.ErrNotFound) {
+						t.Fatal("rejected Begin persisted a challenge")
+					}
+					if _, err := database.EmailVerification(ctx, negativeBegin.RequestID); !errors.Is(err, domain.ErrNotFound) {
+						t.Fatal("rejected Begin persisted an email verification")
+					}
+				}
+				if route.name == "verify" {
+					after, err := database.PublicEmailChallenge(ctx, challenge.ChallengeID)
+					if err != nil || !reflect.DeepEqual(before, after) {
+						t.Fatal("wrong-purpose Verify changed the original challenge")
+					}
+				}
+			})
+		}
+	}
+	crossProductBegin := begin
+	crossProductBegin.RequestID = newID()
+	for _, route := range []struct {
+		name, path string
+		input      any
+	}{
+		{"begin", "/v1/public/email/challenges", crossProductBegin},
+		{"verify", verifyPath, proof},
+	} {
+		t.Run("cross_product_installation/"+route.name, func(t *testing.T) {
+			before, err := database.PublicEmailChallenge(ctx, challenge.ChallengeID)
+			if err != nil {
+				t.Fatal("could not snapshot original challenge")
+			}
+			w := request(t, handler, "POST", route.path, otherInstallation.RefreshToken, origin, route.input, 401, nil)
+			if w.Body.String() != "{\"error\":\"invalid_credential\"}\n" {
+				t.Fatal("other product did not use generic credential rejection")
+			}
+			if _, err := database.PublicEmailChallenge(ctx, crossProductBegin.RequestID); !errors.Is(err, domain.ErrNotFound) {
+				t.Fatal("other-product Begin persisted a challenge")
+			}
+			if _, err := database.EmailVerification(ctx, crossProductBegin.RequestID); !errors.Is(err, domain.ErrNotFound) {
+				t.Fatal("other-product Begin persisted an email verification")
+			}
+			after, err := database.PublicEmailChallenge(ctx, challenge.ChallengeID)
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatal("other-product request changed the original challenge")
+			}
+		})
+	}
+	t.Run("bootstrap_replay_after_denial", func(t *testing.T) {
+		var replay installationbroker.Registration
+		request(t, handler, "POST", "/v1/public/installations", "", origin, allowedBootstrap, 201, &replay)
+		if replay.InstallationKey != allowedInstallation.InstallationKey || replay.Preference != "allowed" || replay.MetricsToken == nil {
+			t.Fatal("allowed bootstrap replay was not idempotent")
+		}
+		denial := installationbroker.PreferenceInput{Preference: "denied", PolicyVersion: policy, RecordedAt: allowedBootstrap.RecordedAt.Add(time.Microsecond)}
+		var denied installationbroker.PreferenceResponse
+		request(t, handler, "PUT", "/v1/public/installations/telemetry-preference", allowedInstallation.RefreshToken, origin, denial, 200, &denied)
+		if denied.Preference != "denied" || denied.InstallationKey != allowedInstallation.InstallationKey {
+			t.Fatal("legacy denial lost installation binding")
+		}
+		subject := store.Subject{Kind: "installation", ID: allowedContext.InstallationID}
+		before, err := database.GetInstallationConsent(ctx, subject, product)
+		if err != nil || before.Preference != "denied" || before.ConsentEpoch != 0 {
+			t.Fatal("legacy denial did not persist denied consent")
+		}
+		w := request(t, handler, "POST", "/v1/public/installations", "", origin, allowedBootstrap, 409, nil)
+		if w.Body.String() != "{\"error\":\"conflict\"}\n" {
+			t.Fatal("old allowed bootstrap did not use generic conflict")
+		}
+		w = request(t, handler, "POST", "/v1/public/installations/token", allowedInstallation.RefreshToken, origin, struct{}{}, 403, nil)
+		if w.Body.String() != "{\"error\":\"telemetry_denied\"}\n" {
+			t.Fatal("denied installation did not reject metrics refresh")
+		}
+		after, err := database.GetInstallationConsent(ctx, subject, product)
+		if err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatal("rejected bootstrap or metrics refresh changed denied consent")
+		}
+		authenticated, err := installations.AuthenticateInstallation(ctx, allowedInstallation.RefreshToken)
+		if err != nil || !reflect.DeepEqual(authenticated, allowedContext) {
+			t.Fatal("rejected bootstrap rotated the installation identity")
+		}
+	})
 	for _, credential := range []string{registered.RegistrationReceipt, installation.RefreshToken} {
 		public("PUT", "/v1/public/account-profile", credential, update, 401, nil)
 		public("POST", "/v1/public/account-sessions/refresh", credential, struct{}{}, 401, nil)
@@ -304,7 +472,7 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 
 	query := productdirectory.QueryInput{ProductID: product, Limit: 10}
 	var page productdirectory.Page
-	request("POST", "/v1/internal/product-directory/query", workloadToken, origin, query, 200, &page)
+	request(t, handler, "POST", "/v1/internal/product-directory/query", workloadToken, origin, query, 200, &page)
 	if page.Product != product || len(page.Entries) != 1 {
 		t.Fatal("scoped directory did not return exactly the owned registration")
 	}
@@ -327,7 +495,7 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 	assertUnknownPermissions(entry.Permissions)
 	check := productdirectory.CheckInput{ProductID: product, References: []string{entry.ContactReference}}
 	var checks productdirectory.Checks
-	request("POST", "/v1/internal/product-directory/check", workloadToken, origin, check, 200, &checks)
+	request(t, handler, "POST", "/v1/internal/product-directory/check", workloadToken, origin, check, 200, &checks)
 	if len(checks.Results) != 1 || checks.Results[0].State != "active" || checks.Results[0].AccountKey != entry.AccountKey || checks.Results[0].Version != updated.Version {
 		t.Fatal("directory check did not re-read current profile")
 	}
@@ -338,10 +506,10 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 			input = check
 		}
 		for _, credential := range []string{registered.AccountToken.AccessToken, registered.RegistrationReceipt, installation.RefreshToken} {
-			request("POST", "/v1/internal/product-directory/"+path, credential, origin, input, 401, nil)
+			request(t, handler, "POST", "/v1/internal/product-directory/"+path, credential, origin, input, 401, nil)
 		}
 	}
-	request("POST", "/v1/internal/product-directory/query", workloadToken, "", productdirectory.QueryInput{ProductID: "other-product"}, 403, nil)
+	request(t, handler, "POST", "/v1/internal/product-directory/query", workloadToken, "", productdirectory.QueryInput{ProductID: "other-product"}, 403, nil)
 
 	var rotated accountbroker.Registration
 	assertNullMetrics(public("POST", "/v1/public/account-sessions/refresh", registered.RefreshToken, struct{}{}, 200, &rotated))
