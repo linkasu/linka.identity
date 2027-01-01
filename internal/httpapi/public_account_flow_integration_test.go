@@ -421,6 +421,34 @@ func publicFlowScenario(t *testing.T, ctx context.Context, database *store.Store
 		})
 	}
 	t.Run("bootstrap_replay_after_denial", func(t *testing.T) {
+		t.Cleanup(func() {
+			// Retire only this fixture's pending work; this is not a real delivery acknowledgment.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			const declarations = `DECLARE $installation AS Utf8; DECLARE $product AS Utf8;`
+			const ownedSuppression = `topic = "telemetry.suppression.requested" AND aggregate_type = "telemetry_preference"
+				AND aggregate_id IN (SELECT id FROM telemetry_preferences WHERE subject_type = "installation"
+				AND subject_id = $installation AND product_id = $product)`
+			params := ydb.ParamsBuilder().Param("$installation").Text(allowedContext.InstallationID).Param("$product").Text(product).Build()
+			if err := database.Client().Exec(cleanupCtx, declarations+`
+				UPDATE outbox_events SET status = "delivered" WHERE status = "pending" AND `+ownedSuppression+`;`,
+				query.WithParameters(params), query.WithTxControl(query.SerializableReadWriteTxControl(query.CommitTx()))); err != nil {
+				t.Fatal("could not retire owned fixture suppression work")
+			}
+			row, err := database.Client().QueryRow(cleanupCtx, declarations+`
+				SELECT COUNT(*) FROM outbox_events WHERE `+ownedSuppression+` AND status != "delivered";`,
+				query.WithParameters(params), query.WithTxControl(query.SnapshotReadOnlyTxControl()))
+			if err != nil {
+				t.Fatal("could not check owned fixture suppression retirement")
+			}
+			var remaining uint64
+			if err := row.Scan(&remaining); err != nil {
+				t.Fatal("could not read owned fixture suppression retirement count")
+			}
+			if remaining != 0 {
+				t.Fatal("owned fixture suppression work remains undelivered")
+			}
+		})
 		var replay installationbroker.Registration
 		request(t, handler, "POST", "/v1/public/installations", "", origin, allowedBootstrap, 201, &replay)
 		if replay.InstallationKey != allowedInstallation.InstallationKey || replay.Preference != "allowed" || replay.MetricsToken == nil {
