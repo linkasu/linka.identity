@@ -68,7 +68,7 @@ jobs:
         run: |
           master_status="$(ssh -F /dev/null -S "$REGISTRY_SSH_DIRECTORY/control" \
             -O check linka-registry-ci@linka.su 2>&1)"
-          master_pattern='^Master running \(pid=([1-9][0-9]*)\)$'
+          master_pattern='^Master running \(pid=([1-9][0-9]*)\)[[:space:]]*$'
           [[ "$master_status" =~ $master_pattern ]]
           master_pid="${BASH_REMATCH[1]}"
           test "$master_pid" -ne 1

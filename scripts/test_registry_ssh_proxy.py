@@ -272,6 +272,13 @@ class RegistryProxyTests(unittest.TestCase):
         self.assertLess(close, wait)
         self.assertIn(["timeout", "30", "tail", "--pid=42424", "-f", "/dev/null"], calls)
 
+    def test_native_crlf_master_reply_is_accepted(self):
+        self.start()
+        self.env["MASTER_CHECK"] = "Master running (pid=42424)\r"
+        self.run_helper("stop")
+        self.assertFalse(self.directory().exists())
+        self.assertIn(["tail", "--pid=42424", "-f", "/dev/null"], self.recorded())
+
     def test_invalid_master_pid_never_exits_or_waits_but_cleans_keys(self):
         self.start()
         self.env["MASTER_CHECK"] = "Master running (pid=not-a-pid)"

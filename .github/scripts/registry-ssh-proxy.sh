@@ -40,7 +40,7 @@ validate_directory() {
 
 cleanup() {
   local status=0 name master_status master_pid master_pending=0
-  local master_pattern='^Master running \(pid=([1-9][0-9]*)\)$'
+  local master_pattern='^Master running \(pid=([1-9][0-9]*)\)[[:space:]]*$'
   validate_directory || { printf '%s\n' 'registry SSH proxy: unsafe cleanup directory' >&2; return 1; }
   [[ -d $directory ]] || return 0
   if [[ -S $directory/control && ! -L $directory/control && -O $directory/control ]]; then
