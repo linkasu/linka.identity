@@ -1,0 +1,24 @@
+name: Registry Network Diagnostic
+
+on:
+  push:
+    branches: [build/registry-network-diagnostic-20270102]
+    paths:
+      - .github/workflows/registry-network-diagnostic.yml
+      - scripts/registry_network_probe.py
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline diagnostic self-check
+        run: python3 -B scripts/registry_network_probe.py --self-test
+      - name: Observe public registry network only
+        run: python3 -B scripts/registry_network_probe.py --probe
