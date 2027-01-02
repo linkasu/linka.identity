@@ -102,6 +102,18 @@ jobs:
           "$HOME/yandex-cloud/bin/yc" config set service-account-key /tmp/yc-key.json
           "$HOME/yandex-cloud/bin/yc" config set cloud-id "$YC_CLOUD_ID"
           "$HOME/yandex-cloud/bin/yc" config set folder-id "$YC_FOLDER_ID"
+      - name: Checkout reviewed registry transport
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .registry-transport
+          persist-credentials: false
+      - name: Start registry SSH proxy
+        env:
+          REGISTRY_SSH_PRIVATE_KEY: ${{ secrets.REGISTRY_SSH_PRIVATE_KEY }}
+          REGISTRY_SSH_KNOWN_HOSTS: ${{ secrets.REGISTRY_SSH_KNOWN_HOSTS }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.registry-transport/.github/scripts/registry-ssh-proxy.sh" start
       - name: Mirror immutable image and resolve exact digest
         id: mirror
         env:
@@ -109,6 +121,9 @@ jobs:
           GHCR_ACTOR: ${{ github.actor }}
           YC_SA_KEY_JSON: ${{ secrets.YC_SA_KEY_JSON }}
           YC_REGISTRY_ID: ${{ secrets.YC_REGISTRY_ID }}
+          HTTP_PROXY: socks5h://127.0.0.1:18443
+          HTTPS_PROXY: socks5h://127.0.0.1:18443
+          NO_PROXY: ghcr.io,.githubusercontent.com,.github.com
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_ACTOR" --password-stdin
           printf '%s' "$YC_SA_KEY_JSON" | docker login cr.yandex --username json_key --password-stdin
@@ -275,6 +290,10 @@ jobs:
         if: failure()
         run: |
           echo '::error::No automatic rollback or schema mutation. Keep the current revision or explicitly deploy the reviewed maintenance candidate; never restore schema-1/2 code after schema-3 migration. Operator investigation is required.'
+      - name: Stop registry SSH proxy
+        if: always() && env.REGISTRY_SSH_DIRECTORY != ''
+        run: |
+          bash "$GITHUB_WORKSPACE/.registry-transport/.github/scripts/registry-ssh-proxy.sh" stop
       - name: Remove deploy service-account key
         if: always()
         run: rm -f /tmp/yc-key.json
